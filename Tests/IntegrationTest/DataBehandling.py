@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 """Compare Helios ToF scans: Reference vs one or more Test scans inside the ROI.
 
-For every test scan a PNG is saved in results/: difference | damage class.
+No alignment: the same pixel is compared in both scans, so the part must not move.
+  - Damage is split into connected regions (pixels deeper than NO_DAMAGE_MM; regions
+    smaller than MIN_REGION_PX are ignored as noise).
+  - Each region's depth = its REPORT_PERCENTILE percentile. The deepest pixels are usually
+    edge pixels that read too deep (viewing angle, light bouncing off the wall); the
+    percentile skips those.
+  - Each region is classified on that depth; the scan gets the worst region's class.
+For every test scan a PNG is saved in results/<test>_p<REPORT_PERCENTILE>.png:
+difference | damage class.
 Positive difference = Test surface farther from the camera (pit, material missing).
-Negative difference = Test surface closer (raised, material added).
+Negative difference = Test surface closer (raised, material added). Raised always counts
+as no damage and is shown as 0.
 
-Damage depth = |difference| perpendicular to the surface:
+Damage depth = difference perpendicular to the surface:
     No damage     category 0     depth <= NO_DAMAGE_MM
     Minor damage  category 1-3   depth <= MINOR_MAX_MM
     Major damage  category 4-5   depth >  MINOR_MAX_MM
@@ -20,19 +29,19 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 import numpy as np
 from scipy import ndimage
-from scipy.spatial import cKDTree
 
 # =========================================================================== SETTINGS
-REFERENCE = Path("captures/Reference4")
-TESTS = [Path("captures/MaxDmg1")]
+REFERENCE = Path(__file__).parent / "captures/RefTest10"
+TESTS = [Path(__file__).parent / "captures/MinDmgTest10",Path(__file__).parent / "captures/NoDmgTest10",Path(__file__).parent / "captures/MaxDmgTest10"]
 OUTPUT_DIR = Path(__file__).parent / "results"
 
-FRAMES = slice(None)          # frame_0030 .. frame_0100  (slice(None) = all frames)
+FRAMES = slice(None)             # which frames to use (slice(None) = all frames)
 ROI = [132, 480, 195, 285]       # [x_min, x_max, y_min, y_max] in sensor pixels (col, row)
-ALIGN = False                    # True = ICP-align Test to Reference first (object moved)
-SMOOTH_PX = 3                   # median filter on the difference before classifying (1 = off)
+SMOOTH_PX = 5                    # median filter on the difference before classifying (1 = off)
 NO_DAMAGE_MM = 1.0
 MINOR_MAX_MM = 5.0
+REPORT_PERCENTILE = 92           # region depth = this percentile of its pixels
+MIN_REGION_PX = 20               # smaller regions are ignored as noise
 # ====================================================================================
 
 CLASSES = ["No damage (cat. 0)", "Minor damage (cat. 1-3)", "Major damage (cat. 4-5)"]
@@ -74,97 +83,22 @@ def load_scan(folder):
     return xyz
 
 
-def normals(xyz, step=2):
-    """Surface normals (towards the camera) and cos(incidence angle) per pixel."""
+def cos_incidence(xyz, ray, step=2):
+    """cos(angle between the surface normal and the camera ray) per pixel."""
     dx = np.full_like(xyz, np.nan)
     dy = np.full_like(xyz, np.nan)
     dx[:, step:-step] = xyz[:, 2 * step:] - xyz[:, :-2 * step]
     dy[step:-step] = xyz[2 * step:] - xyz[:-2 * step]
     n = np.cross(dx, dy)
     n /= np.linalg.norm(n, axis=2, keepdims=True)
-    n[np.sum(n * xyz, axis=2) > 0] *= -1                      # camera is at the origin
-    ray = xyz / np.linalg.norm(xyz, axis=2, keepdims=True)
-    return n, np.clip(-np.sum(n * ray, axis=2), 0, 1)
-
-
-def rotation(rvec):
-    """Rotation vector -> rotation matrix (Rodrigues)."""
-    angle = np.linalg.norm(rvec)
-    if angle < 1e-12:
-        return np.eye(3)
-    k = rvec / angle
-    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-    return np.eye(3) + np.sin(angle) * K + (1 - np.cos(angle)) * K @ K
-
-
-def align_icp(src, dst, dst_n, iterations=100, max_corr_mm=20.0):
-    """Robust point-to-plane ICP: (R, t) so that R @ src + t lies on dst.
-    Points far off the surface (the damage) are left out, so only undamaged surface drives it."""
-    tree = cKDTree(dst)
-    R, t = np.eye(3), np.zeros(3)
-    for _ in range(iterations):
-        s = src @ R.T + t
-        dist, idx = tree.query(s, distance_upper_bound=max_corr_mm)
-        ok = np.isfinite(dist)
-        s, n = s[ok], dst_n[idx[ok]]
-        r = np.sum((s - dst[idx[ok]]) * n, axis=1)
-        mad = 1.4826 * np.median(np.abs(r - np.median(r)))
-        keep = np.abs(r - np.median(r)) < max(2.5 * mad, 0.3)
-        s, n, r = s[keep], n[keep], r[keep]
-        L = float(np.mean(np.linalg.norm(s, axis=1)))         # scales rotation to mm
-        A = np.hstack([np.cross(s, n) / L, n])
-        H = A.T @ A
-        x = np.linalg.solve(H + 1e-3 * np.trace(H) / 6 * np.eye(6), A.T @ -r)
-        x[:3] /= L
-        dR = rotation(x[:3])
-        R, t = dR @ R, dR @ t + x[3:]
-        if np.linalg.norm(x[:3]) < 1e-6 and np.linalg.norm(x[3:]) < 1e-3:
-            break
-    return R, t
-
-
-def fit_projection(xyz):
-    """Fit 3D point -> (col, row) in the ROI image from the measured points."""
-    rows, cols = np.nonzero(np.isfinite(xyz[..., 2]))
-    p = xyz[rows, cols]
-
-    def terms(pts):
-        a, b = pts[:, 0] / pts[:, 2], pts[:, 1] / pts[:, 2]
-        return np.column_stack([np.ones_like(a), a, b, a * a, a * b, b * b,
-                                a ** 3, a * a * b, a * b * b, b ** 3])
-    T = terms(p)
-    c_col = np.linalg.lstsq(T, cols, rcond=None)[0]
-    c_row = np.linalg.lstsq(T, rows, rcond=None)[0]
-    return lambda pts: (terms(pts) @ c_col, terms(pts) @ c_row)
+    return np.clip(np.abs(np.sum(n * ray, axis=2)), 0, 1)
 
 
 def depth_difference(xyz_ref, xyz_test):
-    """Align Test to Reference, return Test - Reference (mm) perpendicular to the surface."""
-    n_ref, cos_inc = normals(xyz_ref)
-    rows, cols = np.nonzero(np.isfinite(xyz_ref[..., 2]))
-    p = xyz_ref[rows, cols]
-
-    if not ALIGN:                                             # same pixel in both scans
-        info = "no alignment"
-        q = xyz_test[rows, cols]
-    else:
-        use = np.all(np.isfinite(n_ref), axis=2)
-        src = xyz_test[np.isfinite(xyz_test[..., 2])]
-        R, t = align_icp(src, xyz_ref[use], n_ref[use])
-        angle = np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))
-        info = f"aligned: {np.linalg.norm(t):.2f} mm / {angle:.2f} deg"
-
-        # Where does each reference surface point sit in the Test image? Compare along the ray.
-        col_t, row_t = fit_projection(xyz_ref)((p - t) @ R)  # point in the Test frame
-        q = np.column_stack([ndimage.map_coordinates(xyz_test[..., k], [row_t, col_t],
-                                                     order=1, cval=np.nan) for k in range(3)])
-        q = q @ R.T + t                                       # back in the Reference frame
-    print(f"  {info}")
-
-    ray = p / np.linalg.norm(p, axis=1, keepdims=True)
-    diff = np.full(xyz_ref.shape[:2], np.nan, np.float32)
-    diff[rows, cols] = np.sum((q - p) * ray, axis=1)
-    return diff * cos_inc, info
+    """Test - Reference (mm) at the same pixel, along the camera ray, made perpendicular
+    to the surface with cos(incidence angle)."""
+    ray = xyz_ref / np.linalg.norm(xyz_ref, axis=2, keepdims=True)
+    return np.sum((xyz_test - xyz_ref) * ray, axis=2) * cos_incidence(xyz_ref, ray)
 
 
 def smooth(img, size):
@@ -176,23 +110,57 @@ def smooth(img, size):
     return out
 
 
-def save_png(path, diff, cls, title):
+def find_regions(depth):
+    """Connected damage regions: pixels deeper than NO_DAMAGE_MM, regions smaller than
+    MIN_REGION_PX ignored (noise / edge specks)."""
+    lab, n = ndimage.label(np.nan_to_num(depth) > NO_DAMAGE_MM)
+    return [m for m in (lab == i for i in range(1, n + 1)) if m.sum() >= MIN_REGION_PX]
+
+
+def classify(value):
+    """Depth (mm) -> class index 0 / 1 / 2."""
+    return 0 if value <= NO_DAMAGE_MM else (1 if value <= MINOR_MAX_MM else 2)
+
+
+def region_stats(depth, regions):
+    """Per region: reported depth (REPORT_PERCENTILE of its pixels, mm), class and position."""
+    x0, _, y0, _ = ROI
+    rows = []
+    for k, m in enumerate(regions, 1):
+        d = float(np.percentile(depth[m], REPORT_PERCENTILE))
+        rr, cc = np.nonzero(m)
+        rows.append(dict(region=k, pixels=int(m.sum()),
+                         cols=f"{cc.min() + x0}-{cc.max() + x0}", rows=f"{rr.min() + y0}-{rr.max() + y0}",
+                         depth=d, cls=classify(d), mask=m, centre=(cc.mean() + x0, rr.mean() + y0)))
+    return rows
+
+
+def save_png(path, diff, stats, title):
     x0, x1, y0, y1 = ROI
     extent = [x0 - 0.5, x1 + 0.5, y1 + 0.5, y0 - 0.5]        # axes in sensor pixels
-    lim = max(float(np.nanpercentile(np.abs(diff), 98)), NO_DAMAGE_MM)
+    lim = max(float(np.nanpercentile(diff, 98)), NO_DAMAGE_MM)
 
-    fig, axes = plt.subplots(2, 1, figsize=(12, 7), constrained_layout=True)
-    cm = plt.get_cmap("RdBu_r").copy()
+    fig, axes = plt.subplots(2, 1, figsize=(12, 7.5), constrained_layout=True)
+    cm = plt.get_cmap("Reds").copy()
     cm.set_bad("lightgray")
-    im = axes[0].imshow(diff, cmap=cm, vmin=-lim, vmax=lim, extent=extent,
+    im = axes[0].imshow(diff, cmap=cm, vmin=0, vmax=lim, extent=extent,
                         interpolation="nearest")
-    axes[0].set_title("Test - Reference (mm)   red = deeper, blue = raised")
+    axes[0].set_title("Test - Reference (mm)   red = deeper   (raised set to 0)")
     fig.colorbar(im, ax=axes[0], shrink=0.9)
 
+    # class map: every pixel of a region gets the region's class
+    cls = np.full(diff.shape, -1, np.int8)
+    cls[np.isfinite(diff)] = 0
+    for s in stats:
+        cls[s["mask"]] = s["cls"]
     colors = ["lightgray", "#d9f0d3", "#fdae61", "#d7191c"]
     axes[1].imshow(cls + 1, cmap=ListedColormap(colors), vmin=0, vmax=3, extent=extent,
                    interpolation="nearest")
-    axes[1].set_title("Damage class")
+    for s in stats:
+        axes[1].annotate(f"#{s['region']}  p{REPORT_PERCENTILE} {s['depth']:.2f} mm", s["centre"],
+                         ha="center", va="center", fontsize=8,
+                         bbox=dict(boxstyle="round,pad=0.2", fc="white", alpha=0.8, lw=0))
+    axes[1].set_title(f"Damage class per region (from region p{REPORT_PERCENTILE})")
     axes[1].legend([plt.Rectangle((0, 0), 1, 1, color=c) for c in colors],
                    ["No data"] + CLASSES, loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=9)
     fig.suptitle(title)
@@ -203,24 +171,28 @@ def save_png(path, diff, cls, title):
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     xyz_ref = load_scan(REFERENCE)
-    diffs = {}
     for test_dir in TESTS:
-        xyz_test = load_scan(test_dir)
-        diff, info = depth_difference(xyz_ref, xyz_test)
+        diff = depth_difference(xyz_ref, load_scan(test_dir))
+        depth = smooth(diff, SMOOTH_PX)
+        stats = region_stats(depth, find_regions(depth))
+        diff = np.where(diff < 0, 0, diff)                    # raised = no damage: show as 0
 
-        depth = np.abs(smooth(diff, SMOOTH_PX))
-        cls = np.full(diff.shape, -1, np.int8)                # -1 = no data
-        cls[np.isfinite(depth)] = 0
-        cls[depth > NO_DAMAGE_MM] = 1
-        cls[depth > MINOR_MAX_MM] = 2
-        max_depth = float(np.nanmax(depth))
-        title = (f"{test_dir.name} vs {REFERENCE.name}:  {CLASSES[cls.max()]}  |  "
-                 f"max depth {max_depth:.2f} mm  |  {info}")
+        worst = max(stats, key=lambda s: s["depth"], default=None)
+        verdict = CLASSES[worst["cls"]] if worst else CLASSES[0]
+        reported = f"{worst['depth']:.2f} mm" if worst else "-"
+        title = (f"{test_dir.name} vs {REFERENCE.name}:  {verdict}  |  "
+                 f"depth (p{REPORT_PERCENTILE}) {reported}")
         print(f"  -> {title}")
-        save_png(OUTPUT_DIR / f"{test_dir.name}.png", diff, cls, title)
-        diffs[test_dir.name] = diff
-    return diffs
+        if stats:
+            print(f"     {'#':>2} {'pixels':>6} {'cols':>9} {'rows':>9} "
+                  f"{'p' + str(REPORT_PERCENTILE):>6}  class")
+            for s in stats:
+                print(f"     {s['region']:>2} {s['pixels']:>6} {s['cols']:>9} {s['rows']:>9} "
+                      f"{s['depth']:>6.2f}  {CLASSES[s['cls']]}")
+        else:
+            print(f"     no region of >= {MIN_REGION_PX} px deeper than {NO_DAMAGE_MM} mm")
+        save_png(OUTPUT_DIR / f"{test_dir.name}_p{REPORT_PERCENTILE}.png", diff, stats, title)
 
 
 if __name__ == "__main__":
-    diffs = main()
+    main()

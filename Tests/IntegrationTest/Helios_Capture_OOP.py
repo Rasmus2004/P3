@@ -32,14 +32,10 @@ import numpy as np
 from arena_api.system import system
 
 # =========================================================================== SETTINGS
-NUM_FRAMES = 25                                       # how many frames to capture
+NUM_FRAMES = 50                                        # how many frames to capture
 OUTPUT_DIR = Path(__file__).parent / "captures"        # parent folder for all runs
 USE_TIMESTAMP_SUBFOLDER = True                         # True: new subfolder per run
 BUFFER_TIMEOUT_MS = 2000                               # wait time per frame before giving up
-WARMUP_FRAMES = 25                                     # frames grabbed and thrown away before saving (0 = off)
-WARMUP_SECONDS = 0                                     # extra thermal warm-up: stream and discard for this long.
-                                                       # ToF depth drifts while the sensor heats up; use 600-1200
-                                                       # (10-20 min) for calibration / accuracy runs.
 
 # Camera settings (defaults = what the camera was set to before, for variable control)
 OPERATING_MODE = "Distance1500mm"     # "Distance1500mm" or "Distance6000mm"

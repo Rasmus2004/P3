@@ -26,7 +26,7 @@ import numpy as np
 from arena_api.system import system
 
 # =========================================================================== SETTINGS
-NUM_FRAMES = 20                                       # how many frames to capture
+NUM_FRAMES = 100                                       # how many frames to capture
 OUTPUT_DIR = Path(__file__).parent / "captures"        # parent folder for all runs
 USE_TIMESTAMP_SUBFOLDER = True                         # True: new subfolder per run
 BUFFER_TIMEOUT_MS = 2000                               # wait time per frame before giving up

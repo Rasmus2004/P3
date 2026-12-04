@@ -15,15 +15,15 @@ from pathlib import Path
 import numpy as np
 
 # =========================================================================== SETTINGS
-PLY_FOLDER = Path(__file__).parent / "captures/20261126_140350"  # folder with the .ply files
+PLY_FOLDER = Path(__file__).parent / "captures/20261202_091113"  # folder with the .ply files
 NUM_FILES = 160          # how many files to use (the first N, sorted by name)
 CENTER_RADIUS = 2       # 0 = only the exact middle pixel; 2 = median over a 5x5 patch, etc.
 SHOW_WINDOW = True      # show the median point cloud in Open3D
 
 # Linear correction from Calibrate.py:  corrected = (measured - CAL_OFFSET) / CAL_SLOPE
 # Set CAL_SLOPE = 1.0 and CAL_OFFSET = 0.0 to see the raw, uncorrected values.
-CAL_SLOPE = 1.00142
-CAL_OFFSET = 0.85
+CAL_SLOPE = 1.02682
+CAL_OFFSET = -11.10
 # ====================================================================================
 
 PLY_TYPES = {"float": "<f4", "uchar": "u1", "uint": "<u4", "ushort": "<u2", "double": "<f8"}
