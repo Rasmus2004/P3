@@ -1,0 +1,2 @@
+In this folder you will find a Geogebra file that is a regression based off of the Lucid Vision Helios technical specification for precision.
+This regression was used to calculate the target precision needed for 
